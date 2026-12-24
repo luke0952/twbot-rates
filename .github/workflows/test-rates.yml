@@ -7,51 +7,126 @@ on:
 jobs:
   test-rates:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+
     steps:
-      - name: 下載臺銀美元匯率
-        shell: bash
+      - name: 安裝 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: 安裝 Playwright
         run: |
-          set -euo pipefail
+          python -m pip install playwright
+          python -m playwright install --with-deps chromium
 
-          MONTH=$(TZ=Asia/Taipei date +%Y-%m)
-          URL="https://rate.bot.com.tw/xrt/flcsv/0/${MONTH}/USD"
-
-          echo "下載網址：$URL"
-
-          curl -L --fail --show-error \
-            --connect-timeout 15 \
-            --max-time 60 \
-            -A "Mozilla/5.0" \
-            -D headers.txt \
-            -o rates.csv \
-            "$URL"
-
-          echo "HTTP 回應："
-          cat headers.txt
-
-          echo "檔案大小："
-          wc -c rates.csv
-
-          echo "CSV 內容："
-          head -n 10 rates.csv
-
-          python3 - <<'PY'
+      - name: 測試臺銀匯率下載
+        run: |
+          python - <<'PY'
+          import asyncio
           import csv
+          import re
           from pathlib import Path
+          from datetime import datetime
+          from zoneinfo import ZoneInfo
+          from playwright.async_api import async_playwright
 
-          raw = Path("rates.csv").read_bytes()
-          for encoding in ("utf-8-sig", "cp950"):
-              try:
-                  text = raw.decode(encoding)
-                  break
-              except UnicodeDecodeError:
-                  continue
-          else:
-              raise SystemExit("無法辨識檔案編碼")
+          async def main():
+              month = datetime.now(
+                  ZoneInfo("Asia/Taipei")
+              ).strftime("%Y-%m")
 
-          rows = list(csv.reader(text.splitlines()))
-          if len(rows) < 2 or len(rows[0]) < 3:
-              raise SystemExit("回傳內容不是預期的 CSV")
+              url = f"https://rate.bot.com.tw/xrt/flcsv/0/{month}/USD"
+              print("下載網址：", url)
 
-          print("CSV 基本格式檢查成功")
+              async with async_playwright() as p:
+                  browser = await p.chromium.launch(headless=True)
+                  context = await browser.new_context(
+                      accept_downloads=True,
+                      locale="zh-TW",
+                      timezone_id="Asia/Taipei"
+                  )
+                  page = await context.new_page()
+
+                  try:
+                      await page.goto(
+                          "https://rate.bot.com.tw/xrt?Lang=zh-TW",
+                          timeout=45000,
+                          wait_until="domcontentloaded"
+                      )
+
+                      print("網頁標題：", await page.title())
+
+                      await page.evaluate(
+                          """url => {
+                              const a = document.createElement('a');
+                              a.href = url;
+                              a.textContent = 'Download CSV';
+                              document.body.appendChild(a);
+                          }""",
+                          url
+                      )
+
+                      async with page.expect_download(timeout=30000) as info:
+                          await page.get_by_text(
+                              "Download CSV", exact=True
+                          ).click()
+
+                      download = await info.value
+                      await download.save_as("rates.csv")
+
+                      raw = Path("rates.csv").read_bytes()
+
+                      for encoding in ("utf-8-sig", "cp950"):
+                          try:
+                              text = raw.decode(encoding)
+                              break
+                          except UnicodeDecodeError:
+                              continue
+                      else:
+                          raise RuntimeError("無法辨識 CSV 編碼")
+
+                      rows = list(csv.reader(text.splitlines()))
+
+                      if "<html" in text.lower():
+                          raise RuntimeError("收到 HTML 而非 CSV")
+
+                      if len(rows) < 2 or len(rows[0]) < 3:
+                          raise RuntimeError("CSV 格式異常")
+
+                      if not any(
+                          any(re.fullmatch(r"20\d{6}", c.strip())
+                              or re.fullmatch(r"20\d{2}[-/]\d{2}[-/]\d{2}", c.strip())
+                              for c in row)
+                          and any(c.strip() == "USD" for c in row)
+                          for row in rows[1:]
+                      ):
+                          raise RuntimeError("未找到預期美元歷史匯率紀錄")
+
+                      print("下載及基本資料驗證成功")
+                      print("檔案大小：", len(raw))
+                      print("前五筆資料：")
+                      for row in rows[:6]:
+                          print(row)
+
+                  except Exception as e:
+                      print("錯誤：", str(e))
+                      print("目前網址：", page.url)
+                      print("網頁標題：", await page.title())
+                      await page.screenshot(path="error.png")
+                      raise
+                  finally:
+                      await browser.close()
+
+          asyncio.run(main())
           PY
+
+      - name: 保存測試結果
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: twbot-test-result
+          path: |
+            rates.csv
+            error.png
+          if-no-files-found: ignore
