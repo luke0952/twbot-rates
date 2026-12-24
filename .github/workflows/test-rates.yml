@@ -4,10 +4,121 @@ name: TWbot 臺銀匯率測試
 on:
   workflow_dispatch:
   schedule:
-    - cron: "5 8 * * *"
+    - cron: "5,15 8 * * *"
 
 jobs:
+
+  # TWBOT_RETRY_GUARD_V1
+  check-existing-rate:
+    runs-on: ubuntu-latest
+    outputs:
+      should_fetch: ${{ steps.check.outputs.should_fetch }}
+
+    steps:
+      - name: Install Firebase SDK
+        if: github.event_name == 'schedule'
+        run: python3 -m pip install firebase-admin
+
+      - name: Check today's official exchange rate
+        id: check
+        env:
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          python3 <<'PYCODE'
+          import os
+          import json
+          from datetime import datetime
+          from decimal import Decimal, InvalidOperation
+          from zoneinfo import ZoneInfo
+
+          should_fetch = True
+
+          if os.environ["EVENT_NAME"] == "schedule":
+              import firebase_admin
+              from firebase_admin import credentials, firestore
+
+              account = json.loads(
+                  os.environ["FIREBASE_SERVICE_ACCOUNT"]
+              )
+
+              if account.get("project_id") != "twbot-ec200":
+                  raise RuntimeError("Firebase project mismatch")
+
+              firebase_admin.initialize_app(
+                  credentials.Certificate(account)
+              )
+
+              db = firestore.client()
+
+              today = datetime.now(
+                  ZoneInfo("Asia/Taipei")
+              ).date().isoformat()
+
+              snapshot = db.collection(
+                  "exchangeRates"
+              ).document(
+                  "USD_" + today
+              ).get()
+
+              if snapshot.exists:
+                  data = snapshot.to_dict() or {}
+
+                  try:
+                      rate = Decimal(str(
+                          data.get("spotBuying", "")
+                      ))
+                      valid_rate = (
+                          rate.is_finite()
+                          and Decimal("0") < rate < Decimal("100")
+                      )
+                  except (InvalidOperation, ValueError):
+                      valid_rate = False
+
+                  source = str(
+                      data.get("source", "")
+                  ).lower()
+
+                  official = (
+                      "rate.bot.com.tw" in source
+                      or source in {
+                          "bot",
+                          "bank of taiwan",
+                          "臺灣銀行",
+                          "台灣銀行"
+                      }
+                  )
+
+                  if (
+                      valid_rate
+                      and official
+                      and data.get("date") == today
+                      and data.get("currency") == "USD"
+                  ):
+                      should_fetch = False
+                      print("今日官方匯率已存在，跳過下載。")
+
+              if should_fetch:
+                  print("尚無今日有效官方匯率，執行下載。")
+
+          else:
+              print("手動執行工作流程，允許下載。")
+
+          with open(
+              os.environ["GITHUB_OUTPUT"],
+              "a",
+              encoding="utf-8"
+          ) as output:
+              output.write(
+                  "should_fetch="
+                  + str(should_fetch).lower()
+                  + "\n"
+              )
+          PYCODE
+
   test-rates:
+    needs: check-existing-rate
+    if: ${{ needs.check-existing-rate.outputs.should_fetch == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
 
