@@ -1,0 +1,59 @@
+name: TWbot 臺銀匯率測試
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-rates:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+
+    steps:
+      - name: 測試臺銀歷史 CSV
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          MONTH=$(TZ=Asia/Taipei date +%Y-%m)
+          URL="https://rate.bot.com.tw/xrt/flcsv/0/${MONTH}/USD"
+
+          echo "來源網址：$URL"
+
+          curl --fail --silent --show-error \
+            --location \
+            --max-time 30 \
+            --dump-header headers.txt \
+            --output rates.csv \
+            "$URL"
+
+          python3 - <<'PY'
+          import csv
+          import io
+          from pathlib import Path
+
+          data = Path("rates.csv").read_bytes()
+          print("資料大小：", len(data), "Bytes")
+
+          text = data.decode("utf-8-sig", errors="replace")
+
+          if any(x in text.lower() for x in [
+              "<html", "<!doctype", "verify-url",
+              "challenge validation", "<iframe"
+          ]):
+              raise SystemExit("失敗：收到 HTML 或安全驗證頁面")
+
+          rows = list(csv.reader(io.StringIO(text)))
+
+          if len(rows) < 2 or len(rows[0]) < 2:
+              raise SystemExit("失敗：不是有效 CSV 表格")
+
+          print("CSV 初步讀取成功")
+          print("資料筆數：", len(rows) - 1)
+          print("欄位：", rows[0])
+
+          for row in rows[1:6]:
+              print(row)
+          PY
